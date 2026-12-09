@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -22,6 +23,12 @@ const (
 
 	// dailyRollupPageSize is the maximum number of data points of a single dailyRollUp response.
 	dailyRollupPageSize = maxRollupDays
+
+	// stepsScope is the OAuth 2.0 scope required to read steps.
+	stepsScope = "https://www.googleapis.com/auth/googlehealth.activity_and_fitness.readonly"
+
+	// errHelpAuth is appended to the errors that require re-authentication.
+	errHelpAuth = "re-authenticate with \"fitbit-dump auth -e <access token JSON>\""
 )
 
 // endpoints are variables so that tests can point them to a local server.
@@ -45,6 +52,20 @@ type Token struct {
 
 // LoadToken reads the access token JSON file.
 func LoadToken(path string) (*Token, error) {
+	ret, err := readTokenFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if ret.AccessToken == "" && ret.RefreshToken == "" {
+		return nil, fmt.Errorf("%s: neither access_token nor refresh_token is set", path)
+	}
+	return ret, nil
+}
+
+// readTokenFile reads the access token JSON file without requiring any token to
+// be set, so that the auth command can also read a file that only holds the
+// client credentials.
+func readTokenFile(path string) (*Token, error) {
 	body, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -53,25 +74,47 @@ func LoadToken(path string) (*Token, error) {
 	if err = json.Unmarshal(body, &ret); err != nil {
 		return nil, fmt.Errorf("%s: invalid access token JSON: %w", path, err)
 	}
-	if ret.AccessToken == "" && ret.RefreshToken == "" {
-		return nil, fmt.Errorf("%s: neither access_token nor refresh_token is set", path)
-	}
 	return &ret, nil
 }
 
-// SaveToken writes the access token JSON file.
+// SaveToken writes the access token JSON file. The file is replaced atomically,
+// so that a concurrent run never reads a partially written token.
 func SaveToken(path string, token *Token) error {
 	body, err := json.MarshalIndent(token, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, append(body, '\n'), 0o600)
+	body = append(body, '\n')
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		// write through a symlink, so that a token file linked to e.g. a mounted
+		// secret keeps pointing at its target
+		path = resolved
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*")
+	if err != nil {
+		// the directory is not writable although the file may be, so fall back to
+		// writing in place rather than failing
+		return os.WriteFile(path, body, 0o600)
+	}
+	defer func() { _ = os.Remove(tmp.Name()) }() // no-op after a successful rename
+	if _, err = tmp.Write(body); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err = tmp.Close(); err != nil {
+		return err
+	}
+	if err = os.Chmod(tmp.Name(), 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
 }
 
 // Refresh obtains a new access token using the refresh token. The access token
 // is refreshed on every run, because the expiry recorded in the access token
 // JSON does not necessarily match the expiry known to the server. It reports
-// whether the token was updated.
+// whether the token was updated. An expired or revoked refresh token is
+// reported as an error that isRefreshTokenExpired recognises.
 func (t *Token) Refresh(verbose bool) (bool, error) {
 	if t.RefreshToken == "" {
 		// without a refresh token the access token has to be used as is
@@ -89,16 +132,12 @@ func (t *Token) Refresh(verbose bool) (bool, error) {
 	if verbose {
 		fmt.Println("Update credential ...")
 	}
-	body, err := postForm(tokenEndpoint, values)
+	res, err := tokenRequest(values)
 	if err != nil {
 		return false, err
 	}
-	var res tokenResponse
-	if err = json.Unmarshal(body, &res); err != nil {
-		return false, err
-	}
 	if res.AccessToken == "" {
-		return false, fmt.Errorf("token endpoint returned no access_token: %s", strings.TrimSpace(string(body)))
+		return false, errors.New("token endpoint returned no access_token")
 	}
 	t.AccessToken = res.AccessToken
 	if res.RefreshToken != "" {
@@ -124,6 +163,67 @@ type tokenResponse struct {
 	RefreshToken string `json:"refresh_token"`
 	Scope        string `json:"scope"`
 	TokenType    string `json:"token_type"`
+}
+
+// tokenRequest exchanges values for a token at the token endpoint. An error
+// response of the endpoint is returned as a *tokenError, so that the caller can
+// tell a rejected grant from a network failure.
+func tokenRequest(values url.Values) (*tokenResponse, error) {
+	body, err := postForm(tokenEndpoint, values)
+	if err != nil {
+		var statusErr *httpStatusError
+		if errors.As(err, &statusErr) {
+			if tokenErr := parseTokenError(statusErr.Body); tokenErr != nil {
+				return nil, tokenErr
+			}
+		}
+		return nil, err
+	}
+	var res tokenResponse
+	if err = json.Unmarshal(body, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+// tokenError is an error response of the OAuth 2.0 token endpoint, such as
+// invalid_grant.
+type tokenError struct {
+	Code        string `json:"error"`
+	Description string `json:"error_description"`
+	URI         string `json:"error_uri"`
+}
+
+func parseTokenError(body string) *tokenError {
+	var ret tokenError
+	if err := json.Unmarshal([]byte(body), &ret); err != nil || ret.Code == "" {
+		return nil
+	}
+	return &ret
+}
+
+func (e *tokenError) Error() string {
+	msg := fmt.Sprintf("the token endpoint rejected the request (%s", e.Code)
+	if e.Description != "" {
+		msg += ": " + strings.TrimSpace(e.Description)
+	}
+	msg += ")"
+	switch e.Code {
+	case "invalid_grant":
+		// the refresh token expired (7 days while the OAuth consent screen is in
+		// the "Testing" status) or was revoked
+		msg += ": the access token JSON has to be replaced: " + errHelpAuth
+	case "invalid_client":
+		msg += ": check client_id and client_secret in the access token JSON"
+	}
+	return msg
+}
+
+// isRefreshTokenExpired reports whether err means that the refresh token is no
+// longer accepted and has to be replaced by re-authenticating.
+func isRefreshTokenExpired(err error) bool {
+	var tokenErr *tokenError
+	return errors.As(err, &tokenErr) && tokenErr.Code == "invalid_grant"
 }
 
 // Steps is a daily step count saved to the SQLite database.

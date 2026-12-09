@@ -18,8 +18,8 @@ func setCLI(t *testing.T, env string, output string, duration string) {
 	old := CLI
 	t.Cleanup(func() { CLI = old })
 	CLI.Env = env
-	CLI.Output = output
-	CLI.Duration = duration
+	CLI.Dump.Output = output
+	CLI.Dump.Duration = duration
 	CLI.Debug = false
 }
 
@@ -59,7 +59,7 @@ func TestRun(t *testing.T) {
 	}
 
 	setCLI(t, tokenPath, dbPath, "1d")
-	if err := run(); err != nil {
+	if err := run(&CLI.Dump); err != nil {
 		t.Fatalf("run returned an error: %s", err)
 	}
 
@@ -83,7 +83,7 @@ func TestRun(t *testing.T) {
 	}
 
 	// running twice must be idempotent
-	if err = run(); err != nil {
+	if err = run(&CLI.Dump); err != nil {
 		t.Fatalf("the second run returned an error: %s", err)
 	}
 	var count int
@@ -131,7 +131,7 @@ func TestRunAlwaysRefreshesToken(t *testing.T) {
 	}
 
 	setCLI(t, tokenPath, filepath.Join(dir, "out.sqlite3"), "1d")
-	if err := run(); err != nil {
+	if err := run(&CLI.Dump); err != nil {
 		t.Fatalf("run returned an error: %s", err)
 	}
 	if !refreshed {
@@ -203,7 +203,7 @@ func TestRunRetriesAfter401(t *testing.T) {
 	}
 
 	setCLI(t, tokenPath, filepath.Join(dir, "out.sqlite3"), "1d")
-	if err := run(); err != nil {
+	if err := run(&CLI.Dump); err != nil {
 		t.Fatalf("run returned an error: %s", err)
 	}
 	if healthCalls != 2 {

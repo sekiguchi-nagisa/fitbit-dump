@@ -11,12 +11,32 @@ import (
 	_ "github.com/mattn/go-sqlite3"
 )
 
+// exit codes of the command.
+const (
+	// exitFailure is any error other than a rejected refresh token.
+	exitFailure = 1
+	// exitAuthRequired means the refresh token is no longer accepted and the
+	// access token JSON has to be replaced by re-authenticating. It is distinct
+	// so that a cron job can tell a needed re-authentication from a transient
+	// failure and notify someone.
+	exitAuthRequired = 2
+)
+
 var CLI struct {
-	Version  kong.VersionFlag `short:"v" help:"Show version information"`
-	Env      string           `short:"e" required:"" help:"Set access token JSON file"`
-	Output   string           `short:"o" required:"" help:"Set output file"`
-	Duration string           `short:"d" optional:"" default:"1m" help:"Set duration (1d, 1w, 1m, 1y)"`
-	Debug    bool             `optional:"" default:"false" help:"Set debug mode"`
+	Version kong.VersionFlag `short:"v" help:"Show version information"`
+	Env     string           `short:"e" required:"" help:"Set access token JSON file"`
+	Debug   bool             `optional:"" default:"false" help:"Set debug mode"`
+
+	// Dump is the default command, so that the flags can be given without
+	// naming the command.
+	Dump dumpCmd `cmd:"" default:"withargs" help:"Dump steps into the output file"`
+	Auth authCmd `cmd:"" help:"Obtain a new access token JSON by re-authenticating"`
+}
+
+// dumpCmd fetches steps and saves them.
+type dumpCmd struct {
+	Output   string `short:"o" required:"" help:"Set output file"`
+	Duration string `short:"d" optional:"" default:"1m" help:"Set duration (1d, 1w, 1m, 1y)"`
 }
 
 var version = "" // for version embedding (specified like "-X main.version=v0.1.0")
@@ -42,18 +62,42 @@ func getVersion() string {
 }
 
 func main() {
-	kong.Parse(&CLI, kong.UsageOnError(), kong.Vars{"version": getVersion()})
+	ctx := kong.Parse(&CLI, kong.UsageOnError(), kong.Vars{"version": getVersion()})
 	if CLI.Version {
 		fmt.Println(getVersion())
 		os.Exit(0)
 	}
-	if err := run(); err != nil {
+	var err error
+	if ctx.Command() == "auth" {
+		err = runAuth(&CLI.Auth)
+	} else {
+		err = run(&CLI.Dump)
+	}
+	if err != nil {
 		slog.Error(err.Error())
-		os.Exit(1)
+	}
+	os.Exit(exitCode(err))
+}
+
+// exitCode maps the result of a run to the exit status of the process. An
+// expired refresh token gets its own status, so that a scheduled job can tell a
+// needed re-authentication from a transient failure.
+func exitCode(err error) int {
+	switch {
+	case err == nil:
+		return 0
+	case isRefreshTokenExpired(err):
+		return exitAuthRequired
+	default:
+		return exitFailure
 	}
 }
 
-func run() error {
+func run(cmd *dumpCmd) error {
+	// serialize concurrent runs, because each of them refreshes and rewrites the
+	// access token JSON
+	defer lockToken(CLI.Env)()
+
 	// get access_token
 	credential, err := LoadToken(CLI.Env)
 	if err != nil {
@@ -73,7 +117,7 @@ func run() error {
 	}
 
 	// get steps
-	out, err := GetSteps(credential, CLI.Duration, CLI.Debug)
+	out, err := GetSteps(credential, cmd.Duration, CLI.Debug)
 	if err != nil && isUnauthorized(err) && credential.RefreshToken != "" {
 		// the refreshed access token was rejected; refresh it once more and retry.
 		if CLI.Debug {
@@ -85,7 +129,7 @@ func run() error {
 		if err = SaveToken(CLI.Env, credential); err != nil {
 			return fmt.Errorf("error SaveToken: %w", err)
 		}
-		out, err = GetSteps(credential, CLI.Duration, CLI.Debug)
+		out, err = GetSteps(credential, cmd.Duration, CLI.Debug)
 	}
 	if err != nil {
 		return fmt.Errorf("error GetSteps: %w", err)
@@ -98,7 +142,7 @@ func run() error {
 	}
 
 	// save to DB
-	db, err := sql.Open("sqlite3", CLI.Output)
+	db, err := sql.Open("sqlite3", cmd.Output)
 	if err != nil {
 		return fmt.Errorf("error Open: %w", err)
 	}
